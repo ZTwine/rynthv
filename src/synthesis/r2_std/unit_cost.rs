@@ -13,31 +13,13 @@ pub(crate) fn embedding_name(selector: &[u8]) -> Vec<u8> {
 
 const CATEGORIES: &[&str] = &[
     "vowel", "diphthong", "stop", "affricate", "fricative", "aspirate",
-    "liquid", "nasal", "semivowel", "coda", "silence",
+    "liquid", "nasal", "semivowel", "coda", "silence", "breath",
 ];
-/// Symbols the UDE inventory has no row of its own for, mapped to the row that
-/// represents them. Only the embedding lookup is aliased: `label()` identity,
-/// the declared phone category and every target-rule pattern keep the written
-/// symbol, so a real `cl` unit is still preferred over a `sil` unit and keeps
-/// its stop duration handling. Japanese declares `cl` as an ordinary row, and
-/// the real lookup runs first, so this table never displaces it.
-const ALIASES: &[(&str, &str)] = &[("cl", "sil"), ("br", "sil")];
-
-fn alias(label: &str) -> Option<&'static str> {
-    ALIASES
-        .iter()
-        .find(|(from, _)| *from == label)
-        .map(|(_, to)| *to)
-}
 pub(crate) struct UnitCostModel {
     members: Vec<Member>,
     ids: HashMap<String, usize>,
     japanese: bool,
     categories: Vec<u8>,
-    /// Categories of the declared phones past `base_count`. The UDE has no
-    /// embedding row for them, but they are real phones the bank's units carry,
-    /// so their declared class must survive or `cl` reads as unknown.
-    tail_categories: HashMap<String, u8>,
     cache: Mutex<HashMap<[usize; 5], Arc<[f32]>>>,
     distances: Mutex<HashMap<DistanceKey, f64>>,
 }
@@ -57,17 +39,11 @@ impl UnitCostModel {
         let base = pack.base_count;
         let mut ids = HashMap::with_capacity(base);
         let mut categories = Vec::with_capacity(base);
-        let mut tail_categories = HashMap::new();
         for (index, (symbol, class)) in pack.phones[..base].iter().enumerate() {
             let kind = CATEGORIES.iter().position(|&name| name == class.as_str())
                 .ok_or_else(|| Error::Text(format!("Unknown STD phone category: {class}")))?;
             ids.insert(symbol.clone(), index);
             categories.push(kind as u8);
-        }
-        for (symbol, class) in &pack.phones[base..] {
-            let kind = CATEGORIES.iter().position(|&name| name == class.as_str())
-                .ok_or_else(|| Error::Text(format!("Unknown STD phone category: {class}")))?;
-            tail_categories.insert(symbol.clone(), kind as u8);
         }
         if bank.configuration.single_text("ude_arch")? != "factorized" {
             return Err(Error::Unsupported("STD UDE architecture"));
@@ -106,7 +82,6 @@ impl UnitCostModel {
             ids,
             japanese,
             categories,
-            tail_categories,
             cache: Mutex::new(HashMap::new()),
             distances: Mutex::new(HashMap::new()),
         })
@@ -119,17 +94,24 @@ impl UnitCostModel {
         self.ids["sil"]
     }
 
+    fn direct_index(&self, label: &str) -> Option<usize> {
+        self.ids.get(label).or_else(|| {
+            if !self.japanese { return None; }
+            self.ids.get(label.trim_end_matches(|c: char| c.is_ascii_digit()))
+        }).copied()
+    }
+
+    // SV1 1.11.2, RVA 35d250: both synthetic phones borrow the silence
+    // embedding, but retain distinct classes for timing and unit selection.
     fn index(&self, label: &str) -> Option<usize> {
-        self.ids
-            .get(label)
-            .or_else(|| {
-                if !self.japanese {
-                    return None;
-                }
-                self.ids.get(label.trim_end_matches(|c: char| c.is_ascii_digit()))
-            })
-            .or_else(|| alias(label).and_then(|to| self.ids.get(to)))
-            .copied()
+        self.direct_index(label).or_else(|| match label {
+            "cl" | "br" => self.ids.get("sil").copied(),
+            _ => None,
+        })
+    }
+
+    pub(super) fn represents(&self, context: [&str; 5]) -> bool {
+        context.iter().all(|label| self.index(label).is_some())
     }
 
     pub(super) fn map(&self, context: [&str; 5]) -> Result<[usize; 5]> {
@@ -171,19 +153,22 @@ impl UnitCostModel {
         Ok(features)
     }
     pub fn category_name(&self, phone: &str) -> Option<&'static str> {
-        if let Some(&kind) = self.tail_categories.get(phone) {
-            return Some(CATEGORIES[usize::from(kind)]);
-        }
-        self.index(phone).map(|i| CATEGORIES[usize::from(self.categories[i])])
+        self.phone_class(phone).map(|id| CATEGORIES[usize::from(id)])
     }
-    pub fn category(&self, phone: &str) -> u8 {
-        // A declared tail phone keeps the class the table gives it; only its
-        // embedding is borrowed from the alias. Consulting `index` first would
-        // report `cl` as silence and `phonetics` would reject it as unknown.
-        if let Some(&kind) = self.tail_categories.get(phone) {
-            return kind;
+
+    fn phone_class(&self, phone: &str) -> Option<u8> {
+        if let Some(index) = self.direct_index(phone) {
+            return Some(self.categories[index]);
         }
-        self.index(phone).map_or(10, |i| self.categories[i])
+        match phone {
+            "cl" => Some(2),
+            "br" => Some(11),
+            _ => None,
+        }
+    }
+
+    pub fn category(&self, phone: &str) -> u8 {
+        self.phone_class(phone).unwrap_or(10)
     }
     pub fn cost(&self, target: [&str; 5], candidate: [&str; 5], silence: bool) -> Result<f64> {
         let equal = target[2] == candidate[2];
@@ -270,27 +255,5 @@ impl Tensor {
             return Err(Error::Format("UDE affine nonfinite output"));
         }
         Ok(output)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{alias, ALIASES};
-
-    #[test]
-    fn declared_tail_symbols_alias_onto_the_silence_row() {
-        assert_eq!(alias("cl"), Some("sil"));
-        assert_eq!(alias("br"), Some("sil"));
-        assert_eq!(alias("sil"), None);
-        assert_eq!(alias("p"), None);
-    }
-
-    #[test]
-    fn aliases_never_target_an_aliased_symbol() {
-        // A chain would make the real-row-first lookup ambiguous.
-        for (from, to) in ALIASES {
-            assert!(alias(to).is_none(), "{to} is both a source and a target");
-            assert_ne!(from, to, "self-alias for {from}");
-        }
     }
 }

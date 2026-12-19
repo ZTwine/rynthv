@@ -172,29 +172,17 @@ impl Selector {
                     unit: handle.unit,
                     phone: handle.phone + 1,
                 };
-                let cost = match model
-                    .cost(
+                let left_context = context(bank, handle);
+                let right_context = context(bank, right);
+                if !model.represents(left_context) || !model.represents(right_context) {
+                    continue;
+                }
+                let cost =
+                    model.cost(
                         target.refs(),
-                        context(bank, handle),
+                        left_context,
                         model.category(target.context[2].as_str()) == 10,
-                    )
-                    .and_then(|left| {
-                        model
-                            .cost(next, context(bank, right), model.category(next[2]) == 10)
-                            .map(|right| left + right)
-                    }) {
-                    Ok(cost) => cost,
-                    // A bank unit carrying a symbol the UDE cannot represent is
-                    // unrankable rather than fatal. Aliased `cl`/`br` already
-                    // resolve, so this is a label the bank itself invented;
-                    // dropping the candidate lets the remaining units and the
-                    // `sil` fallback above keep the phrase singing.
-                    // `map` reports an unknown symbol as `Text`, while the
-                    // inventory-shape guards above report `Unsupported`; both
-                    // mean this candidate cannot be ranked.
-                    Err(Error::Unsupported(_)) | Err(Error::Text(_)) => continue,
-                    Err(error) => return Err(error),
-                };
+                    )? + model.cost(next, right_context, model.category(next[2]) == 10)?;
                 if !cost.is_finite() {
                     return Err(Error::Format("nonfinite candidate rank"));
                 }
@@ -217,7 +205,7 @@ impl Selector {
             }
             let current: Vec<f64> = ranked[t]
                 .iter()
-                .map(|&h| unrankable(self.rules.cost(model, target.refs(), context(bank, h))))
+                .map(|&h| self.rules.cost(model, target.refs(), context(bank, h)))
                 .collect::<Result<_>>()?;
             let previous: Vec<f64> = if t == 0 {
                 Vec::new()
@@ -225,7 +213,7 @@ impl Selector {
                 ranked[t - 1]
                     .iter()
                     .map(|h| {
-                        unrankable(self.rules.cost(
+                        self.rules.cost(
                             model,
                             target.refs(),
                             context(
@@ -235,7 +223,7 @@ impl Selector {
                                     phone: h.phone + 1,
                                 },
                             ),
-                        ))
+                        )
                     })
                     .collect::<Result<_>>()?
             };
@@ -331,17 +319,6 @@ impl Selector {
         Ok(Selection {
             handles,
         })
-    }
-}
-/// A candidate whose context the UDE cannot embed is scored with the same
-/// sentinel the dynamic program already treats as unreachable, instead of
-/// aborting the phrase. `ranked` is fixed by this point, so the row lengths
-/// must stay intact; the `total >= 1e8` guard reports the all-unreachable case.
-fn unrankable(value: Result<f64>) -> Result<f64> {
-    match value {
-        Ok(cost) => Ok(cost),
-        Err(Error::Unsupported(_)) | Err(Error::Text(_)) => Ok(1e8),
-        Err(error) => Err(error),
     }
 }
 fn valid(bank: &StdBank, h: Handle) -> bool {
