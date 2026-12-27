@@ -175,6 +175,10 @@ impl IPlugViewTrait for PluginPlugView {
             .with_size(LogicalSize::new(w as f32, h as f32));
         match EguiWindow::create(settings, Editor(self.session.clone(), self.resize.clone())) {
             Ok(window) => {
+                // baseview leaves an X11 window unmapped until it is shown; the
+                // host only sees the parent's blank surface until then. Windows
+                // and macOS show on create, X11 needs the explicit call.
+                let _ = window.show();
                 self.window.replace(Some(window));
                 kResultOk
             }
