@@ -1,7 +1,11 @@
 use crate::session::PluginSession;
 use egui_baseview::{
-    EguiWindow, EguiWindowSettings, Frame,
-    baseview::{HandlerError, Window, dpi::LogicalSize},
+    EguiWindow, EguiWindowSettings, Frame, GraphicsConfig,
+    baseview::{
+        HandlerError, Window,
+        dpi::LogicalSize,
+        gl::GlConfig,
+    },
 };
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 use rynthvx::{
@@ -180,9 +184,24 @@ impl IPlugViewTrait for PluginPlugView {
         // The host keeps the parent valid until removed().
         let handle = unsafe { WindowHandle::borrow_raw(raw) };
         let (w, h) = self.size.get();
+        // The X11 child window otherwise gets an alpha-enabled visual (depth 32)
+        // while the host parent is typically depth 24. Some compositors/XWayland
+        // refuse to present such a child, and the NVIDIA X driver has crashed while
+        // tearing down these resources. An opaque framebuffer matches the parent.
+        #[cfg(target_os = "linux")]
+        let graphics = GraphicsConfig {
+            gl_config: GlConfig {
+                alpha_bits: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let graphics = GraphicsConfig::default();
         let settings = EguiWindowSettings::new()
             .with_parent(&handle)
-            .with_size(LogicalSize::new(w as f32, h as f32));
+            .with_size(LogicalSize::new(w as f32, h as f32))
+            .with_graphics_config(graphics);
         match EguiWindow::create(settings, Editor(self.session.clone(), self.resize.clone())) {
             Ok(window) => {
                 // The X11 child must be mapped before the host can display it.

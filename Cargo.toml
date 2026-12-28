@@ -162,9 +162,15 @@ codegen-units = 1
 members = [
     ".",
     "crates/ara2_sys",
+    "crates/baseview",
     "crates/rynthvx_phone_helper",
     "crates/rynthv_vst3_common",
     "crates/rynthv_plugin_vst3",
     "crates/rynthv_ara_vst3",
     "crates/rynthv_plugin_test",
 ]
+
+# Local baseview fork: GLX-first context selection and no XPresent frame wait
+# on X11, so the VST3 editor draws under XWayland and NVIDIA X servers.
+[patch.crates-io]
+baseview = { path = "crates/baseview" }
